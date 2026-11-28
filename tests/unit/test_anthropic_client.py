@@ -17,10 +17,12 @@ from structlog.testing import capture_logs
 from sixstars.clients import anthropic_client
 from sixstars.clients._http import NotConfiguredError
 from sixstars.clients.anthropic_client import (
+    AnthropicBadRequest,
     AnthropicClient,
     AnthropicError,
     AnthropicRefusal,
     InvalidModelOutput,
+    can_fall_back,
     cost_usd,
     first_json,
     output_format,
@@ -360,3 +362,156 @@ def test_system_with_schema_is_deterministic() -> None:
     first = anthropic_client.system_with_schema("Sys ", Verdict)
     assert first == anthropic_client.system_with_schema("Sys ", Verdict)
     assert first.startswith("Sys\n\nReply with exactly one JSON object")
+
+
+# ── Fallback account ────────────────────────────────────────
+# A call that fails on the main account is sent once to the fallback account, every call tries the main
+# account first, and request errors, refusals and shadow runs never fall back.
+
+OK = '{"ok": true, "confidence": 0.9}'
+REQUEST = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+
+
+def status(code: int) -> anthropic.APIStatusError:
+    return anthropic.APIStatusError("boom", response=httpx2.Response(code, request=REQUEST), body=None)
+
+
+@pytest.fixture
+def seen(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
+    """Captures alerts and usage rows; `ai.fallback_enabled` reads as true unless a test changes it."""
+    captured: dict[str, list[Any]] = {"events": [], "notify": [], "usage": []}
+    monkeypatch.setattr(
+        anthropic_client.events, "emit", lambda event, *a, **k: captured["events"].append(event) or 1
+    )
+    monkeypatch.setattr(
+        anthropic_client.notify, "send", lambda sev, title, body="": captured["notify"].append(title) or True
+    )
+    monkeypatch.setattr(
+        anthropic_client.usage, "record", lambda service, op, **k: captured["usage"].append((service, k))
+    )
+    monkeypatch.setattr(anthropic_client.settings, "get_bool", lambda key, default=True: True)
+    return captured
+
+
+def ask_with(client: AnthropicClient) -> Verdict:
+    return client.complete_json("p1_spike_confirm", "You judge.", "Good?", Verdict, "claude-haiku-5-5", 2000)
+
+
+@pytest.mark.parametrize("error", [status(529), status(500), status(429), status(401), status(403)])
+def test_api_failure_on_main_goes_to_fallback(seen: dict[str, list[Any]], error: Exception) -> None:
+    main, backup = FakeSdk(error), FakeSdk(reply(OK))
+    assert ask_with(AnthropicClient(sdk=main, fallback_sdk=backup)).confidence == 0.9
+    assert len(main.requests) == 1 and len(backup.requests) == 1
+    assert backup.requests[0] == main.requests[0]  # same model, prompt and options
+    assert seen["events"] == ["anthropic.fallback_used"]
+    assert len(seen["notify"]) == 1
+    outcomes = [(k["detail"].outcome, k["detail"].detail) for _, k in seen["usage"]]
+    assert outcomes[0][0] == "http_error"
+    assert outcomes[-1] == ("ok", "fallback")
+    assert all(service == "anthropic" for service, _ in seen["usage"])  # same budget
+
+
+def test_unreachable_main_goes_to_fallback(seen: dict[str, list[Any]]) -> None:
+    main = FakeSdk(anthropic.APITimeoutError(request=REQUEST))
+    assert ask_with(AnthropicClient(sdk=main, fallback_sdk=FakeSdk(reply(OK)))).ok is True
+
+
+def test_every_call_tries_main_first(seen: dict[str, list[Any]]) -> None:
+    main, backup = FakeSdk(status(529), reply(OK)), FakeSdk(reply(OK))
+    client = AnthropicClient(sdk=main, fallback_sdk=backup)
+    ask_with(client)
+    ask_with(client)
+    assert len(main.requests) == 2 and len(backup.requests) == 1
+
+
+def test_both_accounts_failing_raises_and_alerts(seen: dict[str, list[Any]]) -> None:
+    client = AnthropicClient(sdk=FakeSdk(status(529)), fallback_sdk=FakeSdk(status(500)))
+    with pytest.raises(AnthropicError, match=r"HTTP 500 \(fallback account\)"):
+        ask_with(client)
+    assert seen["events"] == ["anthropic.fallback_used", "anthropic.fallback_failed"]
+    failed = [k["detail"].detail for _, k in seen["usage"]]
+    assert failed == ["HTTP 529", "fallback: HTTP 500"]
+
+
+def test_bad_request_does_not_fall_back(seen: dict[str, list[Any]]) -> None:
+    main, backup = FakeSdk(bad_request(), reply(OK)), FakeSdk()
+    assert ask_with(AnthropicClient(sdk=main, fallback_sdk=backup)).ok is True  # the schema-in-prompt retry
+    assert backup.requests == [] and seen["events"] == []
+
+
+def test_refusal_does_not_fall_back(seen: dict[str, list[Any]]) -> None:
+    refused = reply("", stop_reason="refusal")
+    backup = FakeSdk()
+    with pytest.raises(AnthropicRefusal):
+        ask_with(AnthropicClient(sdk=FakeSdk(refused), fallback_sdk=backup))
+    assert backup.requests == []
+
+
+def test_kill_switch_turns_fallback_off(seen: dict[str, list[Any]], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(anthropic_client.settings, "get_bool", lambda key, default=True: False)
+    backup = FakeSdk()
+    with pytest.raises(AnthropicError, match="HTTP 529$"):
+        ask_with(AnthropicClient(sdk=FakeSdk(status(529)), fallback_sdk=backup))
+    assert backup.requests == []
+
+
+def test_unreadable_setting_keeps_fallback_on(
+    seen: dict[str, list[Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(key: str, default: bool = True) -> bool:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(anthropic_client.settings, "get_bool", broken)
+    assert ask_with(AnthropicClient(sdk=FakeSdk(status(529)), fallback_sdk=FakeSdk(reply(OK)))).ok is True
+
+
+def test_no_fallback_key_means_no_fallback(seen: dict[str, list[Any]]) -> None:
+    with pytest.raises(AnthropicError, match="HTTP 529"):
+        ask_with(AnthropicClient(sdk=FakeSdk(status(529))))
+    assert seen["events"] == []
+
+
+def test_fallback_key_from_env_builds_a_second_client(
+    seen: dict[str, list[Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built: list[str] = []
+
+    def fake_sdk(key: str) -> Any:
+        built.append(key)
+        return FakeSdk(reply(OK))
+
+    monkeypatch.setattr(anthropic_client, "_new_sdk", fake_sdk)
+    monkeypatch.setattr(
+        anthropic_client,
+        "env",
+        lambda: SimpleNamespace(
+            ANTHROPIC_FALLBACK_API_KEY=SimpleNamespace(get_secret_value=lambda: "sk-fallback")
+        ),
+    )
+    assert ask_with(AnthropicClient(sdk=FakeSdk(status(529)))).ok is True
+    assert built == ["sk-fallback"]
+
+
+def test_shadow_runs_never_fall_back(seen: dict[str, list[Any]]) -> None:
+    backup = FakeSdk()
+    client = AnthropicClient(sdk=FakeSdk(status(529)), fallback_sdk=backup)
+    result = client.complete_raw_json(
+        "p2_clip_writer", "s", "u", {"type": "object"}, "claude-haiku-5-5", 1000, service="anthropic_shadow"
+    )
+    assert result.data is None and "HTTP 529" in (result.error or "")
+    assert backup.requests == []
+
+
+def test_can_fall_back() -> None:
+    assert all(can_fall_back(status(code)) for code in (401, 402, 403, 404, 408, 409, 429, 500, 503, 529))
+    assert not any(can_fall_back(status(code)) for code in (400, 413, 422))
+    assert can_fall_back(anthropic.APIConnectionError(request=REQUEST))
+
+
+def test_bad_request_from_fallback_is_still_a_bad_request(seen: dict[str, list[Any]]) -> None:
+    client = AnthropicClient(
+        sdk=FakeSdk(status(529), status(529)), fallback_sdk=FakeSdk(bad_request(), reply(OK))
+    )
+    # format rejected on the fallback -> the schema-in-prompt retry starts again on the main account
+    assert ask_with(client).ok is True
+    assert isinstance(anthropic_client._as_error(bad_request(), "fallback"), AnthropicBadRequest)

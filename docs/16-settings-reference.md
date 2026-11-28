@@ -296,6 +296,7 @@ Residential proxy (DataImpulse) for the VOD lane only, added 2026-11-18 (migrati
 | `ai.shadow.<prompt_id>` | `["anthropic:claude-haiku-5-5"]` for `p2_clip_writer` and `p9_visual_score` | AI cost plan B1: models asked the same prompt in shadow after a sampled production call; the answers go to `ai_shadow` and never to production (`ai/shadow.py`, job `ai.shadow`). Migration 0041. |
 | `ai.shadow_rate` | `0.2` | Share of hourly/VOD P2 and P9V calls that get a shadow run; express calls never do. `0` turns shadow runs off. Migration 0041. |
 | `ai.shadow_daily_budget_usd` | `2` | Daily cap on shadow requests, recorded in `api_usage` under provider `anthropic_shadow`, which `ai.daily_budget_usd` does not count. Migration 0041. |
+| `ai.fallback_enabled` | `true` | Send an Anthropic call that failed on the main account (after its 3 attempts) to the fallback account `ANTHROPIC_FALLBACK_API_KEY`, same models, counted in the same budget. Off without the key. Migration 0063. |
 | `ai.visual_score_adaptive` | `true` | AI cost plan A2: ask the further `ai.visual_score_samples` only when the first P9V score is from `ai.visual_score_margin` below the hourly pass line up to the line; the frames are cached for the re-asks. Migration 0042. |
 | `ai.visual_score_margin` | `1` | See `ai.visual_score_adaptive`. Migration 0042. |
 | `transcribe.express_provider` | `"openai"` | Hosted transcription for express: groq | openai. |

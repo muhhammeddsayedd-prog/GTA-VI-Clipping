@@ -55,6 +55,7 @@ class Env(BaseSettings):
 
     # Anthropic
     ANTHROPIC_API_KEY: SecretStr | None = None
+    ANTHROPIC_FALLBACK_API_KEY: SecretStr | None = None  # second account, used only on failure
 
     # Transcription (express path)
     GROQ_API_KEY: SecretStr | None = None
