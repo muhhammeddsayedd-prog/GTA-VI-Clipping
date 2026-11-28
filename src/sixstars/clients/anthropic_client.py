@@ -22,6 +22,14 @@ Facts this module relies on:
   cached prefix is untouched; the compiled grammar is cached by the API for 24 hours per schema.
 - The SDK retries network errors, 408, 409, 429 and 5xx itself with backoff and honours `retry-after`;
   `max_retries=2` gives the three attempts the milestone asks for, so tenacity is not stacked on top.
+
+Fallback account (2026-11-28): when `ANTHROPIC_FALLBACK_API_KEY` is set (a second Anthropic account, same
+API and the same models) and `ai.fallback_enabled` is true, a request whose three attempts on the main
+account all fail is sent once more, unchanged, to the fallback account (again up to three attempts). Every
+request tries the main account first; nothing remembers an outage. A request the API rejected as malformed
+(400, 413, 422) is not sent again, and a refusal or an unusable reply is not an API failure, so neither
+falls back. Fallback calls are costed and counted in the same budget (provider `anthropic`, `detail`
+starts with `fallback`). Shadow runs (`anthropic_shadow`) never fall back.
 """
 
 import base64
@@ -35,7 +43,7 @@ from typing import Any, Literal
 import anthropic
 from pydantic import BaseModel, ValidationError
 
-from sixstars import settings, usage
+from sixstars import events, notify, settings, usage
 from sixstars.clients._http import (
     CONNECT_TIMEOUT_S,
     MAX_ATTEMPTS,
@@ -53,6 +61,10 @@ MIN_MAX_TOKENS = 1024  # room for adaptive thinking before the JSON answer
 REPAIR_ATTEMPTS = 2
 LOGGED_REASON_CHARS = 300
 HAIKU_LONG_PROMPT_TOKENS = 100_000
+FALLBACK_SETTING = "ai.fallback_enabled"
+FALLBACK = "fallback"
+# HTTP statuses that mean the request itself is wrong: the fallback account would reject it the same way.
+REQUEST_ERROR_STATUSES = frozenset({400, 413, 422})
 
 BudgetKind = Literal["vod", "express"]
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
@@ -98,6 +110,7 @@ class _Reply:
     cache_write: int
     cache_read: int
     cost: float
+    account: str = "main"  # "main" or "fallback": which Anthropic account answered
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,9 +247,17 @@ def budget_ok(kind: BudgetKind = "vod") -> bool:
 class AnthropicClient:
     """JSON-in, validated-model-out wrapper around the Messages API."""
 
-    def __init__(self, api_key: str | None = None, sdk: Any | None = None) -> None:
+    def __init__(
+        self,
+        api_key: str | None = None,
+        sdk: Any | None = None,
+        fallback_api_key: str | None = None,
+        fallback_sdk: Any | None = None,
+    ) -> None:
         self._api_key = api_key
         self._sdk = sdk
+        self._fallback_api_key = fallback_api_key
+        self._fallback_sdk = fallback_sdk
         self._log = get_logger(SERVICE)
 
     def is_configured(self) -> bool:
@@ -249,12 +270,89 @@ class AnthropicClient:
             key = self._api_key or (secret.get_secret_value() if secret is not None else None)
             if not key:
                 raise NotConfiguredError("ANTHROPIC_API_KEY is not set")
-            self._sdk = anthropic.Anthropic(
-                api_key=key,
-                timeout=anthropic.Timeout(READ_TIMEOUT_S, connect=CONNECT_TIMEOUT_S),
-                max_retries=MAX_ATTEMPTS - 1,
-            )
+            self._sdk = _new_sdk(key)
         return self._sdk
+
+    def _fallback_client(self) -> Any | None:
+        """The SDK of the fallback account, or None when no fallback key is set or `ai.fallback_enabled`
+        is false. A settings read that fails counts as enabled: the fallback is for when things break."""
+        if self._fallback_sdk is None:
+            secret = env().ANTHROPIC_FALLBACK_API_KEY
+            key = self._fallback_api_key or (secret.get_secret_value() if secret is not None else None)
+            if not key:
+                return None
+            self._fallback_sdk = _new_sdk(key)
+        try:
+            enabled = settings.get_bool(FALLBACK_SETTING, True)
+        except Exception as exc:
+            self._log.warning("fallback_setting_unreadable", error=type(exc).__name__)
+            enabled = True
+        return self._fallback_sdk if enabled else None
+
+    def _failed(
+        self,
+        exc: anthropic.APIStatusError | anthropic.APIConnectionError,
+        prompt_id: str,
+        model: str,
+        ref_id: str | None,
+        attempt: int,
+        service: str,
+        account: str,
+    ) -> str:
+        """Log and record one failed request; returns its short reason (`HTTP 529`, `APITimeoutError`)."""
+        prefix = f"{FALLBACK}: " if account == FALLBACK else ""
+        if isinstance(exc, anthropic.APIStatusError):
+            reason = f"HTTP {exc.status_code}"
+            self._log.warning(
+                "api_call_failed",
+                prompt_id=prompt_id,
+                account=account,
+                status=exc.status_code,
+                message=str(exc.message)[:LOGGED_REASON_CHARS],
+            )
+        else:
+            reason = type(exc).__name__
+            self._log.warning("api_call_failed", prompt_id=prompt_id, account=account, error=reason)
+        self._record_failed_call(prompt_id, model, ref_id, attempt, prefix + reason, service)
+        return reason
+
+    def _send(
+        self, kwargs: dict[str, Any], prompt_id: str, ref_id: str | None, attempt: int, service: str
+    ) -> tuple[Any, str]:
+        """Send one Messages request to the main account and, if that fails, to the fallback account.
+        Returns the response and the account that answered; raises the `AnthropicError` family."""
+        model = str(kwargs["model"])
+        try:
+            return self._client().messages.create(**kwargs), "main"
+        except (anthropic.APIStatusError, anthropic.APIConnectionError) as exc:
+            reason = self._failed(exc, prompt_id, model, ref_id, attempt, service, "main")
+            backup = self._fallback_client() if service == SERVICE and can_fall_back(exc) else None
+            if backup is None:
+                raise _as_error(exc) from exc
+        self._fallback_used(prompt_id, model, ref_id, reason)
+        try:
+            return backup.messages.create(**kwargs), FALLBACK
+        except (anthropic.APIStatusError, anthropic.APIConnectionError) as exc:
+            backup_reason = self._failed(exc, prompt_id, model, ref_id, attempt, service, FALLBACK)
+            _alert(
+                "anthropic.fallback_failed",
+                "Anthropic: main and fallback accounts both failing",
+                f"Prompt {prompt_id} ({model}): main {reason}, fallback {backup_reason}.",
+                {"prompt_id": prompt_id, "model": model, "main": reason, "fallback": backup_reason},
+                ref_id,
+            )
+            raise _as_error(exc, FALLBACK) from exc
+
+    def _fallback_used(self, prompt_id: str, model: str, ref_id: str | None, reason: str) -> None:
+        self._log.warning("anthropic_fallback_used", prompt_id=prompt_id, model=model, main_error=reason)
+        _alert(
+            "anthropic.fallback_used",
+            "Anthropic: main account failing, using the fallback account",
+            f"Prompt {prompt_id} ({model}) failed on the main account ({reason}) after 3 attempts and was "
+            "sent to the fallback account. Every call still tries the main account first.",
+            {"prompt_id": prompt_id, "model": model, "main": reason},
+            ref_id,
+        )
 
     def _call(
         self,
@@ -292,22 +390,7 @@ class AnthropicClient:
         if output_config:
             kwargs["output_config"] = output_config
         started = time.monotonic()
-        try:
-            response = self._client().messages.create(**kwargs)
-        except anthropic.APIStatusError as exc:
-            self._log.warning(
-                "api_call_failed",
-                prompt_id=prompt_id,
-                status=exc.status_code,
-                message=str(exc.message)[:LOGGED_REASON_CHARS],
-            )
-            self._record_failed_call(prompt_id, model, ref_id, attempt, f"HTTP {exc.status_code}", service)
-            kind = AnthropicBadRequest if exc.status_code == 400 else AnthropicError
-            raise kind(f"Anthropic API returned HTTP {exc.status_code}") from exc
-        except anthropic.APIConnectionError as exc:
-            self._log.warning("api_call_failed", prompt_id=prompt_id, error=type(exc).__name__)
-            self._record_failed_call(prompt_id, model, ref_id, attempt, type(exc).__name__, service)
-            raise AnthropicError("Anthropic API could not be reached") from exc
+        response, account = self._send(kwargs, prompt_id, ref_id, attempt, service)
 
         used = response.usage
         input_tokens = int(getattr(used, "input_tokens", 0) or 0)
@@ -323,12 +406,14 @@ class AnthropicClient:
             cache_write=cache_write,
             cache_read=cache_read,
             cost=cost_usd(model, input_tokens, output_tokens, cache_write, cache_read),
+            account=account,
         )
         self._log.info(
             "api_call",
             endpoint="messages",
             prompt_id=prompt_id,
             model=model,
+            account=account,
             attempt=attempt,
             stop_reason=response.stop_reason,
             input_tokens=input_tokens,
@@ -355,7 +440,10 @@ class AnthropicClient:
         detail: str | None = None,
         service: str = SERVICE,
     ) -> None:
-        """One `api_usage` row for a request that got a response."""
+        """One `api_usage` row for a request that got a response. A fallback-account reply has `detail`
+        starting with `fallback`."""
+        if reply.account == FALLBACK:
+            detail = f"{FALLBACK}; {detail}" if detail else FALLBACK
         usage.record(
             service,
             prompt_id,
@@ -555,6 +643,42 @@ class AnthropicClient:
             )
             blocks = [*content, {"type": "text", "text": repair}]
         raise InvalidModelOutput(f"{prompt_id}: reply is not valid for {name}: {problem}")
+
+
+def _new_sdk(key: str) -> Any:
+    return anthropic.Anthropic(
+        api_key=key,
+        timeout=anthropic.Timeout(READ_TIMEOUT_S, connect=CONNECT_TIMEOUT_S),
+        max_retries=MAX_ATTEMPTS - 1,
+    )
+
+
+def can_fall_back(exc: anthropic.APIStatusError | anthropic.APIConnectionError) -> bool:
+    """True when a failed request may be sent to the fallback account: the API could not be reached, or
+    it answered with an error that is not about the request itself (401, 403, 429, 5xx, 529, ...). Pure."""
+    if isinstance(exc, anthropic.APIStatusError):
+        return exc.status_code not in REQUEST_ERROR_STATUSES
+    return True
+
+
+def _as_error(
+    exc: anthropic.APIStatusError | anthropic.APIConnectionError, account: str = "main"
+) -> AnthropicError:
+    where = " (fallback account)" if account == FALLBACK else ""
+    if isinstance(exc, anthropic.APIStatusError):
+        kind = AnthropicBadRequest if exc.status_code == 400 else AnthropicError
+        return kind(f"Anthropic API returned HTTP {exc.status_code}{where}")
+    return AnthropicError(f"Anthropic API could not be reached{where}")
+
+
+def _alert(event: str, title: str, body: str, data: dict[str, Any], ref_id: str | None) -> None:
+    """An `events` row and a Telegram `warn` (rate limited by title, 30 minutes). Never raises: an alert
+    problem must not cost the AI call."""
+    try:
+        events.emit(event, "warn", entity_id=ref_id, message=title, data=data, service=SERVICE)
+    except Exception as exc:
+        get_logger(SERVICE).warning("fallback_event_failed", event_type=event, error=type(exc).__name__)
+    notify.send("warn", title, body)
 
 
 def _tagged(tag: str | None, text: str) -> str:

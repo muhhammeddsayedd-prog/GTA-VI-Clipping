@@ -1530,3 +1530,27 @@ Fixes made during the release:
 - OpenAI credit must be funded (incident 2026-11-23), or every thumbnail falls back to the frame. The key may also need organisation verification for GPT Image models.
 - Staging `.env` still lacks the proxy variables for YouTube-sourced moments.
 - 2026-11-26, owner decision: creator days take clips scored 5.5 or more (`longform.solo.min_score`, migration 0062). Mix days keep 7. At 7, only 2 creators had enough moments in a week.
+
+## Anthropic fallback account (owner decision 2026-11-28)
+
+### Built
+- `AnthropicClient` (`clients/anthropic_client.py`) gets a second SDK client for a second Anthropic account, `ANTHROPIC_FALLBACK_API_KEY`, using the same models and the same request.
+- Every request goes to the main account first, with 3 attempts. Only when all of them fail is the same request sent to the fallback account, again with 3 attempts. Nothing remembers an outage: the next call starts on the main account again.
+- Falls back on: network errors and timeouts, 401/402/403/404, 408/409, 429, 5xx and 529.
+- Does not fall back on:
+  - 400, 413 and 422, because the request itself is wrong. The structured-output retry still handles a 400.
+  - refusals and invalid replies, which are not API failures.
+  - shadow runs (`anthropic_shadow`).
+- All 14 prompts (P1–P14) are covered, because they all go through `_call`.
+- Cost: fallback calls use the same prices and the same provider `anthropic`, so `ai.daily_budget_usd` and the monthly cap count them. The `api_usage.detail` of a fallback row starts with `fallback`.
+- Alerts:
+  - each fallback use writes an `anthropic.fallback_used` event and a Telegram warn;
+  - when both accounts fail, it writes an `anthropic.fallback_failed` event and a warn;
+  - warns are rate limited to one per title every 30 minutes by `notify`.
+- Kill switch: setting `ai.fallback_enabled` (migration 0063, default true). Without the key the fallback is off whatever the setting says.
+
+### Deviations
+- Shipped straight to `main` at the owner's request; staging is stopped. Covered by unit tests only.
+
+### Open issues / next
+- Add `ANTHROPIC_FALLBACK_API_KEY=` to `/opt/6stars/.env` on the production server, then restart the containers.

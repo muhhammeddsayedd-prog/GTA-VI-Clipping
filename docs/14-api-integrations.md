@@ -80,6 +80,7 @@ Docs: https://docs.apify.com/api/v2 ; actor page in Apify Store.
 ## 5. Anthropic
 Docs: https://docs.claude.com
 - SDK `anthropic`; models from settings (`claude-sonnet-5-5`, `claude-haiku-5-5`).
+- Fallback account (2026-11-28): optional `ANTHROPIC_FALLBACK_API_KEY`, a second Anthropic account with the same models. A call that fails on the main account after 3 attempts (network, 401/403, 429, 5xx, 529; not 400/413/422, refusals or invalid replies) is sent once to it, again with 3 attempts. Every call tries the main account first. Kill switch `ai.fallback_enabled`. Fallback rows in `api_usage` have `detail` starting with `fallback`; each use writes an `anthropic.fallback_used` event and a Telegram warn (30 min rate limit).
 - ✅ M02 prices per million tokens (pricing page, 17 Nov 2026): Sonnet 5.5 input $2, output $10, 5-minute cache write $2.50, cache read $0.10. Haiku 5.5 input $0.10, output $0.50, cache write $0.125, cache read $0.01 for prompts up to 100,000 tokens; above that $0.50 / $2.50 / $0.625 / $0.05.
 - ✅ M02: both models think by default and thinking counts toward `max_tokens`; depth is set with `output_config.effort`; `temperature`/`top_p`/`top_k` and assistant prefill are rejected. A policy decline is HTTP 200 with `stop_reason: "refusal"`.
 - Use structured outputs: give the JSON schema in the prompt and validate with Pydantic; on invalid JSON retry once with the validation error appended.
