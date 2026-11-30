@@ -26,8 +26,9 @@ Facts this module relies on:
 Fallback account (2026-11-28): when `ANTHROPIC_FALLBACK_API_KEY` is set (a second Anthropic account, same
 API and the same models) and `ai.fallback_enabled` is true, a request whose three attempts on the main
 account all fail is sent once more, unchanged, to the fallback account (again up to three attempts). Every
-request tries the main account first; nothing remembers an outage. A request the API rejected as malformed
-(400, 413, 422) is not sent again, and a refusal or an unusable reply is not an API failure, so neither
+request tries the main account first; nothing remembers an outage. An account out of credit is answered
+with HTTP 400 and does fall back. A request the API rejected as malformed (other 400s, 413, 422) is not sent
+again, and a refusal or an unusable reply is not an API failure, so neither
 falls back. Fallback calls are costed and counted in the same budget (provider `anthropic`, `detail`
 starts with `fallback`). Shadow runs (`anthropic_shadow`) never fall back.
 """
@@ -65,6 +66,9 @@ FALLBACK_SETTING = "ai.fallback_enabled"
 FALLBACK = "fallback"
 # HTTP statuses that mean the request itself is wrong: the fallback account would reject it the same way.
 REQUEST_ERROR_STATUSES = frozenset({400, 413, 422})
+# An account out of credit is answered with HTTP 400 `invalid_request_error` ("Your credit balance is too low
+# to access the Anthropic API", seen in production 2026-11-29): an account problem, not a request problem.
+ACCOUNT_ERROR_MARKERS = ("credit balance", "billing")
 
 BudgetKind = Literal["vod", "express"]
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
@@ -653,11 +657,21 @@ def _new_sdk(key: str) -> Any:
     )
 
 
+def is_account_error(exc: anthropic.APIStatusError) -> bool:
+    """True when the error is about the account (out of credit, billing), whatever its status code. Pure."""
+    error = exc.body.get("error") if isinstance(exc.body, dict) else None
+    if isinstance(error, dict) and error.get("type") == "billing_error":
+        return True
+    text = f"{exc.message} {error.get('message', '') if isinstance(error, dict) else ''}".lower()
+    return any(marker in text for marker in ACCOUNT_ERROR_MARKERS)
+
+
 def can_fall_back(exc: anthropic.APIStatusError | anthropic.APIConnectionError) -> bool:
-    """True when a failed request may be sent to the fallback account: the API could not be reached, or
-    it answered with an error that is not about the request itself (401, 403, 429, 5xx, 529, ...). Pure."""
+    """True when a failed request may be sent to the fallback account: the API could not be reached, the
+    account is out of credit (a 400), or the API answered with an error that is not about the request
+    itself (401, 403, 429, 5xx, 529, ...). Pure."""
     if isinstance(exc, anthropic.APIStatusError):
-        return exc.status_code not in REQUEST_ERROR_STATUSES
+        return is_account_error(exc) or exc.status_code not in REQUEST_ERROR_STATUSES
     return True
 
 
@@ -666,6 +680,9 @@ def _as_error(
 ) -> AnthropicError:
     where = " (fallback account)" if account == FALLBACK else ""
     if isinstance(exc, anthropic.APIStatusError):
+        if is_account_error(exc):
+            # Not a bad request: the structured-output retry must not run for it.
+            return AnthropicError(f"Anthropic account out of credit (HTTP {exc.status_code}){where}")
         kind = AnthropicBadRequest if exc.status_code == 400 else AnthropicError
         return kind(f"Anthropic API returned HTTP {exc.status_code}{where}")
     return AnthropicError(f"Anthropic API could not be reached{where}")
