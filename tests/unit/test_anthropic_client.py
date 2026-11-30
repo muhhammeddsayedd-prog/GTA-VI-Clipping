@@ -515,3 +515,50 @@ def test_bad_request_from_fallback_is_still_a_bad_request(seen: dict[str, list[A
     # format rejected on the fallback -> the schema-in-prompt retry starts again on the main account
     assert ask_with(client).ok is True
     assert isinstance(anthropic_client._as_error(bad_request(), "fallback"), AnthropicBadRequest)
+
+
+def credit_error() -> anthropic.APIStatusError:
+    body = {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Your credit balance is too low to access the Anthropic API. Please go to Plans & "
+            "Billing to upgrade or purchase credits.",
+        },
+    }
+    return anthropic.APIStatusError(
+        "Error code: 400 - " + str(body), response=httpx2.Response(400, request=REQUEST), body=body
+    )
+
+
+def test_main_out_of_credit_goes_to_fallback(seen: dict[str, list[Any]]) -> None:
+    main, backup = FakeSdk(credit_error()), FakeSdk(reply(OK))
+    assert ask_with(AnthropicClient(sdk=main, fallback_sdk=backup)).ok is True
+    assert len(main.requests) == 1 and len(backup.requests) == 1
+    assert "format" in backup.requests[0]["output_config"]  # the same request, structured output kept
+    assert seen["events"] == ["anthropic.fallback_used"]
+
+
+def test_out_of_credit_everywhere_is_not_a_bad_request(seen: dict[str, list[Any]]) -> None:
+    main, backup = FakeSdk(credit_error()), FakeSdk(credit_error())
+    with pytest.raises(AnthropicError, match="out of credit") as raised:
+        ask_with(AnthropicClient(sdk=main, fallback_sdk=backup))
+    assert not isinstance(raised.value, AnthropicBadRequest)
+    assert len(main.requests) == 1  # no schema-in-prompt retry for an account error
+
+
+def test_out_of_credit_without_fallback_is_not_a_bad_request(seen: dict[str, list[Any]]) -> None:
+    main = FakeSdk(credit_error())
+    with pytest.raises(AnthropicError, match="out of credit") as raised:
+        ask_with(AnthropicClient(sdk=main))
+    assert not isinstance(raised.value, AnthropicBadRequest) and len(main.requests) == 1
+
+
+def test_account_errors_are_recognised() -> None:
+    assert anthropic_client.is_account_error(credit_error())
+    billing = anthropic.APIStatusError(
+        "x", response=httpx2.Response(402, request=REQUEST), body={"error": {"type": "billing_error"}}
+    )
+    assert anthropic_client.is_account_error(billing) and can_fall_back(billing)
+    assert can_fall_back(credit_error())
+    assert not anthropic_client.is_account_error(bad_request()) and not can_fall_back(bad_request())
